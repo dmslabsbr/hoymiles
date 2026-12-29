@@ -5,10 +5,13 @@ Main API for Hoymiles
 import hashlib
 import json
 import logging
+import math
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from argon2.low_level import Type, hash_secret_raw
@@ -20,6 +23,7 @@ from const import (
     HEADER_DATA,
     HEADER_LOGIN,
     HTTP_STATUS_CODE,
+    LIVE_DATA_VARIANTS,
     LOCAL_TIMEZONE,
     LOGIN_API,
     SETTING_BATTERY_CONFIG,
@@ -27,6 +31,28 @@ from const import (
 )
 
 module_logger = logging.getLogger("HoymilesAdd-on.hoymilesapi")
+
+
+REAL_POWER_KEYS = (
+    "real_power",
+    "real_power_kw",
+    "real_power_measurement",
+    "real_power_total_increasing",
+    "power_ratio",
+)
+
+
+# Seconds between two logins caused by a rejected token, protects the account
+TOKEN_RENEWAL_PAUSE = 60
+
+
+def to_watts(value):
+    """Return a finite, non-negative number or None"""
+    try:
+        watts = float(value)
+    except (TypeError, ValueError):
+        return None
+    return watts if math.isfinite(watts) and watts >= 0 else None
 
 
 class SingletonMeta(type):
@@ -45,6 +71,9 @@ class SingletonMeta(type):
 
 class ConnectionHM(metaclass=SingletonMeta):
     token = None
+    # Shared by all plants and threads: only one login at a time
+    lock = threading.Lock()
+    last_renewal = None
 
 
 class PlantObject:
@@ -188,12 +217,8 @@ class RequestHandler(object):
                         self.logger.debug(
                             f"{api} Error: {retv['status']} {retv['message']}"
                         )
-                        if retv["status"] == "100":
-                            # request new token
-                            if self.get_token():
-                                # chama pega solar novamente
-                                retv["status"], retv["data"] = self.request_solar_data()
-                        elif retv["status"] == "3":
+                        # status 100 (token rejected) is handled by Hoymiles.send_payload
+                        if retv["status"] == "3":
                             self.logger.error("Wrong plant id!!")
                             sys.exit(0)
                 else:
@@ -273,7 +298,7 @@ class ArgonToken(object):
 
         if data.get("status") != "0":
             self.logger.error(f"Login failed: {data.get('message')}")
-            return False
+            return False, ""
 
         token = data["data"].get("token", "")
         if not token:
@@ -300,6 +325,7 @@ class LegacyToken(object):
         pass_hex = pass_hash.hexdigest()
 
         ret = False
+        token = ""
         payload = json.dumps({"user_name": user, "password": pass_hex})
         header = dict(HEADER_LOGIN)
         login, s_code = self._request_handler.send_post_request(
@@ -374,7 +400,42 @@ class Hoymiles(object):
         Returns:
             dict: _description_
         """
-        return self._request_handler.send_payload(api, header, payload)
+        token = self.connection.token
+        header = {**header, "Authorization": token}
+        retv = self._request_handler.send_payload(api, header, payload)
+        if not self._token_rejected(retv):
+            return retv
+        if self.renew_token(token):
+            header["Authorization"] = self.connection.token
+            retv = self._request_handler.send_payload(api, header, payload)
+            if not self._token_rejected(retv):
+                return retv
+        self.logger.error(f"Token rejected, no data from {api}")
+        return {}
+
+    @staticmethod
+    def _token_rejected(answer) -> bool:
+        """The cloud reports an expired or replaced token with status 100"""
+        return isinstance(answer, dict) and str(answer.get("status")) == "100"
+
+    def renew_token(self, rejected: str) -> bool:
+        """Log in again after the cloud rejected a token.
+
+        Args:
+            rejected (str): the token that was rejected
+
+        Returns:
+            bool: True if a different token is available now
+        """
+        with self.connection.lock:
+            if self.connection.token != rejected:
+                return True  # another thread was faster
+            last = self.connection.last_renewal
+            if last is not None and time.monotonic() - last < TOKEN_RENEWAL_PAUSE:
+                return False
+            self.connection.last_renewal = time.monotonic()
+            self.logger.info("Token rejected by the cloud, logging in again")
+            return self._login()
 
     def get_token(self) -> bool:
         """Getter for token
@@ -398,7 +459,16 @@ class Hoymiles(object):
         Returns:
             bool: Status of getting token operation
         """
-        status, token = self.get_token()
+        with self.connection.lock:
+            return self._login()
+
+    def _login(self) -> bool:
+        """Get and store a new token. Errors must not end the calling thread."""
+        try:
+            status, token = self.get_token()
+        except Exception as err:
+            self.logger.error(f"Login failed: {type(err).__name__}")
+            return False
         if status:
             self.connection.token = token
             return True
@@ -416,11 +486,7 @@ class Hoymiles(object):
             self.data_dict["load_cnt"] += 1
 
             self.logger.debug(f"solar_data: {self.solar_data}")
-            if not self.solar_data["real_power"]:
-                self.logger.warning("REAL_POWER = 0")
-                time.sleep(60)  # espera 60 segundos
-                self.logger.info("Getting data again")
-                status, self.solar_data = self.request_solar_data()
+            power_known = self.fill_live_power(self.solar_data)
 
             capacity = float(self.solar_data["capacitor"])
 
@@ -428,7 +494,96 @@ class Hoymiles(object):
                 self.logger.error(f"Error capacitor: {capacity}")
             else:
                 self.solar_data = self.adjust_solar_data(self.solar_data)
+                if not power_known:
+                    # null is shown as "unknown" in Home Assistant, not as a false 0 W
+                    for key in REAL_POWER_KEYS:
+                        self.solar_data[key] = None
         return self.solar_data
+
+    def fill_live_power(self, solar_data: dict) -> bool:
+        """Replace an empty or zero real_power with the value of the live data.
+
+        For some plants (seen with MS-A2 batteries) the cloud always reports
+        real_power = 0 here, while the live data hold the real value.
+
+        Returns:
+            bool: False if the current power could not be determined
+        """
+        if to_watts(solar_data.get("real_power")) or self._config.get("USE_ESTAR"):
+            return True
+        solar_data.setdefault("real_power", None)
+        live_power = self.request_live_power()
+        if live_power is None:
+            self.logger.warning("No live data, real_power is unknown")
+            return False
+        self.logger.info(f"real_power from live data: {live_power} W")
+        solar_data["real_power"] = str(live_power)
+        reflux_data = solar_data.get("reflux_station_data")
+        if reflux_data and not to_watts(reflux_data.get("pv_power")):
+            reflux_data["pv_power"] = str(live_power)
+        return True
+
+    def request_live_power(self):
+        """Get current PV power in watts from the live data.
+
+        Returns:
+            float: power, 0 if the plant is offline (night), None if unknown
+        """
+        offline = False
+        for path, body in LIVE_DATA_VARIANTS:
+            try:
+                data = self.request_live_data(path, body)
+            except Exception as err:
+                # Only the type: the message may contain the signed address
+                self.logger.warning(f"Live data failed: {type(err).__name__}")
+                continue
+            if data.get("con") == 0:
+                offline = True
+                continue
+            power = to_watts((data.get("power") or {}).get("pv"))
+            if power is None:
+                power = to_watts((data.get("es") or {}).get("pp"))
+            if power is not None:
+                return power
+        return 0.0 if offline else None
+
+    def request_live_data(self, path: str, body: dict) -> dict:
+        """Request the signed address and read the live data from it"""
+        token = self.connection.token
+        answer = self._post_live(BASE_URL + path, {"sid": self.plant_id})
+        if self._token_rejected(answer) and self.renew_token(token):
+            answer = self._post_live(BASE_URL + path, {"sid": self.plant_id})
+        uri = answer.get("data")
+        if isinstance(uri, dict):
+            uri = uri.get("uri")
+        answer = self._post_live(uri or "", {**body, "sid": self.plant_id})
+        if str(answer.get("status", "0")) != "0":
+            raise ValueError("live data refused")
+        data = answer.get("data", answer)
+        if not isinstance(data, dict):
+            raise ValueError("live data empty")
+        return data
+
+    def _post_live(self, url: str, body: dict) -> dict:
+        """Send the token only to Hoymiles, also when redirected"""
+        for _ in range(4):
+            address = urlsplit(url)
+            if address.scheme != "https" or not (address.hostname or "").endswith(
+                ".hoymiles.com"
+            ):
+                raise ValueError("unexpected live data address")
+            response = requests.post(
+                url,
+                json=body,
+                headers=self._get_auth_header(),
+                timeout=20,
+                allow_redirects=False,
+            )
+            if response.status_code not in (307, 308):
+                response.raise_for_status()
+                return response.json()
+            url = urljoin(url, response.headers["location"])
+        raise ValueError("too many redirects")
 
     def adjust_solar_data(self, solar_data: dict) -> dict:
         """Adjust solar data like unifed measurements units.
