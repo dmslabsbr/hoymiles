@@ -11,6 +11,11 @@ GET_DATA_API = "/pvm-data/api/0/station/data/count_station_real_data"
 GET_ALL_DEVICE_API = "/pvm/api/0/station/select_device_of_tree"
 STATION_FIND = "/pvm/api/0/station/find"
 DATA_FIND_DETAILS = "/pvm/api/0/dev/micro/find"
+# Live data like in the S-Miles app: (path returning the signed address, request body)
+LIVE_DATA_VARIANTS = (
+    ("/pvm/api/0/station/get_sd_uri", {"m": 0, "t": 1, "reflux": 0}),
+    ("/pvmc/api/0/station/get_sd_uri_c", {"m": 0}),
+)
 SETTING_BATTERY_CONFIG = "/pvm-ctl/api/0/dev/setting/write"
 
 

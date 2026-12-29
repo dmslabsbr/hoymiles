@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 1.4.10
+
+        - Take real_power from the live data if the cloud reports 0 or nothing (seen with MS-A2 batteries).
+        - Show "unknown" instead of a false 0 W if the current power can not be determined.
+        - Fix "token verify error": log in again and repeat the request if the cloud rejects the token.
+
 ## 1.4.9
 
         - Autorefresh token mechanism.
